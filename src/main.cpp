@@ -19,6 +19,7 @@
 #include <unordered_map>
 namespace fs = std::filesystem;  
 #include <limits>
+#include <cfloat>         // FLT_EPSILON (runoff carry-forward)
 #include <unordered_set>
 
 // CUDA & GPU Headers
@@ -1378,17 +1379,32 @@ inline RunoffOut compute_runoff_rates_stitched(
 // Global tolerances for runoff rate computation
 // ─────────────────────────────────────────────────────────────────────────────
 // Decreased RUNOFF_ABS_EPS_MM from 1e-2 to 1e-4 to retain baseflow at some locations
+// Note: no longer used by compute_runoff_rates_xdiff (small increases are carried forward)
 constexpr double RUNOFF_ABS_EPS_MM  = 1e-4;   // mm, physical jitter tolerance
 constexpr double RUNOFF_REPAIR_EPS_M = 1e-8;  // m, numeric tolerance for monotone repair
 
+// Converts LOCAL cumulative runoff (meters since chunk t0) into per-bin rates (mm/hr),
+// carrying small increases forward instead of discarding them.
+//
+// Notes:
+//   - Baseline per system = cumulative at chunk start (t0), then the cumulative at
+//     the last bin that reported runoff.
+//   - An increase is reported only if it exceeds float32 rounding
+//     (4*FLT_EPSILON*|cumulative|); the baseline then moves up to the new value.
+//   - Smaller increases and dips report 0 and keep the baseline, so that water is
+//     reported in a later bin (no double counting after an overshoot).
+//   - Water still below the tolerance at chunk end is not passed to the next chunk
+//     (cumulatives restart at 0).
+//   - Output has nq-1 bins (xarray.diff semantics); rates are never negative.
 inline RunoffOut compute_runoff_rates_xdiff(
     const std::vector<float>& dense_local,  // [ns * nq * N_EQ], LOCAL cumulatives (meters)
     int ns, int nq, int N_EQ,
     int idx_surf, int idx_total,
     double query_dt_min,                    // e.g., 60
     const char* tag = "RUNOFF_XDIFF",
-    bool allow_negative = false
+    bool allow_negative = false             // kept for interface; rates are never negative
 ) {
+    (void)allow_negative;
     RunoffOut out;
     const int nbins = std::max(0, nq - 1);
     out.surf_mmhr .assign((size_t)ns * (size_t)nbins, 0.0f);
@@ -1406,57 +1422,54 @@ inline RunoffOut compute_runoff_rates_xdiff(
         return ((size_t)s * (size_t)nq + (size_t)t) * (size_t)N_EQ + (size_t)k;
     };
 
+    // Float32 rounding tolerance (relative to cumulative magnitude)
+    const double TOL_REL = 4.0 * (double)FLT_EPSILON;
+
     double gmin = +1e300, gmax = -1e300;
 
     for (int s = 0; s < ns; ++s) {
+        // Baseline = LOCAL cumulatives at chunk start (meters)
+        double base_s = (double)dense_local[IDX(s, 0, idx_surf )];
+        double base_t = (double)dense_local[IDX(s, 0, idx_total)];
+        if (!std::isfinite(base_s)) base_s = 0.0;
+        if (!std::isfinite(base_t)) base_t = 0.0;
+
         for (int t = 1; t < nq; ++t) {
-            // Consecutive LOCAL cumulatives (meters)
-            double a_surf  = (double)dense_local[IDX(s, t-1, idx_surf )];
-            double b_surf  = (double)dense_local[IDX(s, t  , idx_surf )];
-            double a_total = (double)dense_local[IDX(s, t-1, idx_total)];
-            double b_total = (double)dense_local[IDX(s, t  , idx_total)];
+            const double cs = (double)dense_local[IDX(s, t, idx_surf )];
+            const double ct = (double)dense_local[IDX(s, t, idx_total)];
+            float rs = 0.0f, rt = 0.0f;
 
-            // NaN/Inf guards (hold neighbor)
-            if (!std::isfinite(a_surf )) a_surf  = b_surf;
-            if (!std::isfinite(a_total)) a_total = b_total;
-            if (!std::isfinite(b_surf )) b_surf  = a_surf;
-            if (!std::isfinite(b_total)) b_total = a_total;
-
-            // Monotone repair with numeric tolerance:
-            // if b is below a by more than RUNOFF_REPAIR_EPS_M, snap b up to a
-            if (b_surf + RUNOFF_REPAIR_EPS_M  < a_surf ) b_surf  = a_surf;
-            if (b_total + RUNOFF_REPAIR_EPS_M < a_total) b_total = a_total;
-
-            // Delta (mm) for this bin
-            double dmm_surf  = (b_surf  - a_surf ) * 1000.0;
-            double dmm_total = (b_total - a_total) * 1000.0;
-
-            // Kill tiny jitter (physical tolerance)
-            if (std::abs(dmm_surf ) < RUNOFF_ABS_EPS_MM)  dmm_surf  = 0.0;
-            if (std::abs(dmm_total) < RUNOFF_ABS_EPS_MM)  dmm_total = 0.0;
-
-            // Optional: no negative rates
-            if (!allow_negative) {
-                if (dmm_surf  < 0.0) dmm_surf  = 0.0;
-                if (dmm_total < 0.0) dmm_total = 0.0;
+            // NaN/Inf guards (skip value, keep baseline)
+            if (std::isfinite(cs)) {
+                // Delta (mm) for this bin, reported only above rounding
+                const double tol = TOL_REL * std::max(std::abs(cs), std::abs(base_s));
+                const double d = cs - base_s;
+                if (d > tol) {
+                    rs = (float)(d * 1000.0 / dt_hr);
+                    base_s = cs;   // move baseline only when reported
+                }
+            }
+            if (std::isfinite(ct)) {
+                const double tol = TOL_REL * std::max(std::abs(ct), std::abs(base_t));
+                const double d = ct - base_t;
+                if (d > tol) {
+                    rt = (float)(d * 1000.0 / dt_hr);
+                    base_t = ct;   // move baseline only when reported
+                }
             }
 
             const size_t oi = (size_t)s * (size_t)nbins + (size_t)(t - 1);
-            const float r_s = (float)(dmm_surf  / dt_hr);
-            const float r_t = (float)(dmm_total / dt_hr);
+            out.surf_mmhr [oi] = rs;
+            out.total_mmhr[oi] = rt;
 
-            out.surf_mmhr [oi] = r_s;
-            out.total_mmhr[oi] = r_t;
-
-            gmin = std::min(gmin, (double)r_s);
-            gmax = std::max(gmax, (double)r_s);
-            gmin = std::min(gmin, (double)r_t);
-            gmax = std::max(gmax, (double)r_t);
+            gmin = std::min(gmin, (double)std::min(rs, rt));
+            gmax = std::max(gmax, (double)std::max(rs, rt));
         }
+
     }
 
-    std::printf("[%s] nbins=%d  rate_min=%.6f mm/hr  rate_max=%.6f mm/hr  (neg=%s)\n",
-                tag, nbins, gmin, gmax, allow_negative ? "allowed" : "clamped");
+    std::printf("[%s] nbins=%d  rate_min=%.6f mm/hr  rate_max=%.6f mm/hr  (carry-forward, tol=4*FLT_EPSILON*|c|)\n",
+                tag, nbins, gmin, gmax);
     return out;
 }
 
